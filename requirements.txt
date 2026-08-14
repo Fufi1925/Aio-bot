@@ -1,0 +1,16 @@
+# ---------------------------------------------------------------------------
+# Discord Minecraft Verification Bot - Abhängigkeiten
+# Python 3.11+ erforderlich (getestet mit 3.11 / 3.12 / 3.13)
+# ---------------------------------------------------------------------------
+
+# Discord API Wrapper. 2.6+ wird zwingend benötigt,
+# da erst ab dieser Version Components V2 (LayoutView, Container,
+# Section, TextDisplay, Separator, MediaGallery) unterstützt werden.
+discord.py>=2.6.4,<3.0.0
+
+# HTTP Client (Mojang API) + optionaler interner HTTP-Endpunkt.
+# Wird bereits von discord.py mitgeliefert, hier explizit gepinnt.
+aiohttp>=3.9,<4.0
+
+# .env Unterstützung
+python-dotenv>=1.0.0
