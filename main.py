@@ -52,6 +52,7 @@ async def run() -> None:
     finally:
         if not bot.is_closed():
             await bot.close()
+            
 
 
 def main() -> None:
