@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 from __future__ import annotations
 
 import asyncio
@@ -44,16 +43,10 @@ async def run() -> None:
     except discord.LoginFailure:
         abort(
             "Der DISCORD_TOKEN wurde von Discord abgelehnt.\n\n"
-            "  -> Token im Developer Portal neu erzeugen:\n"
-            "     https://discord.com/developers/applications\n"
-            "     Bot -> Reset Token -> Wert in die .env eintragen."
         )
     except discord.PrivilegedIntentsRequired:
         abort(
             "Der 'SERVER MEMBERS INTENT' ist nicht aktiviert.\n\n"
-            "  -> https://discord.com/developers/applications\n"
-            "     Dein Bot -> Bot -> Privileged Gateway Intents\n"
-            "     -> 'SERVER MEMBERS INTENT' einschalten und speichern."
         )
     except KeyboardInterrupt:
         pass
@@ -65,7 +58,7 @@ async def run() -> None:
 def main() -> None:
     if sys.version_info < (3, 11):
         abort(
-            f"Python 3.11 oder neuer wird benötigt "
+            f"Python 3.11"
             f"(gefunden: {sys.version.split()[0]})."
         )
     try:
