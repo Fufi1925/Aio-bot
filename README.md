@@ -4,41 +4,35 @@
 ## Projektstruktur
 
 ```
-mcverify-bot/
-├── main.py                     # Einstiegspunkt
+Aio-bot/
+├── main.py                     
 ├── requirements.txt
-├── .env.example                # Konfigurationsvorlage
-├── .gitignore                  # schützt .env und data/
+├── .env.example                
 ├── README.md
 │
 ├── bot/
-│   ├── config.py               # Konfiguration + ADMIN_USER_IDS_HARDCODED
-│   ├── client.py               # Bot-Klasse, Cog-Laden, Command-Sync
-│   ├── theme.py                # Farben, Emojis, Bausteine
-│   ├── logging_setup.py        # Logging + Secret-Filter
+│   ├── config.py               
+│   ├── client.py              
+│   ├── theme.py                
+│   ├── logging_setup.py        
 │   │
 │   ├── storage/
-│   │   └── store.py            # JSON-Speicher (atomar, asyncio-sicher)
+│   │   └── store.py            
 │   │
 │   ├── services/
-│   │   ├── codes.py            # Code-Generierung & -Prüfung
-│   │   ├── mojang.py           # UUID-Lookup über die Mojang-API
-│   │   └── verification.py     # Kernlogik: verknüpfen, Rollen, DMs
+│   │   ├── codes.py             
+│   │   ├── mojang.py            
+│   │   └── verification.py     
 │   │
 │   ├── ui/
-│   │   ├── views.py            # ALLE Components-V2-Views
-│   │   └── modals.py           # Eingabefenster
+│   │   ├── views.py           
+│   │   └── modals.py           
 │   │
 │   └── cogs/
-│       ├── verification.py     # /panel /verify /status + Buttons
-│       └── admin.py            # /reset /list /lookup /stats
+│       ├── verification.py     
+│       └── admin.py            
 │
-├── tools/
-│   └── preview.py              # HTML-Vorschau aller Nachrichten
 │
-├── tests/
-│   └── test_smoke.py           # 63 Tests ohne Discord-Verbindung
-│
-└── data/                       # wird automatisch angelegt
+└── data/                       
     └── store.json
 ```
