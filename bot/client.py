@@ -98,8 +98,6 @@ class MCVerifyBot(commands.Bot):
         if not self.config.admin_user_ids:
             log.warning(
                 "!! Es ist KEIN Admin konfiguriert. /panel, /reset und /list "
-                "sind damit für niemanden nutzbar. Trage deine Discord-User-ID "
-                "in bot/config.py (ADMIN_USER_IDS_HARDCODED) oder in der .env "
                 "(ADMIN_USER_IDS) ein."
             )
 
@@ -141,9 +139,7 @@ class MCVerifyBot(commands.Bot):
                 len(missing), ", ".join(missing),
             )
             log.warning(
-                "Discord zeigt sie dann nur als Text an. Lösung: den Bot auf "
-                "den Server einladen, auf dem die Emojis liegen - oder die "
-                "Emojis im Developer Portal unter 'Emojis' hochladen."
+                "emjoi weeden nur als text angeizt"
             )
         else:
             log.info("Alle Custom-Emojis sind erreichbar.")
