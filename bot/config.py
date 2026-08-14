@@ -77,7 +77,13 @@ class Config:
     code_ttl_minutes: int = 10
     code_requests_per_hour: int = 5
 
-    data_file: Path = BASE_DIR / "data" / "store.json"
+    db_host: str = "127.0.0.1"
+    db_port: int = 3306
+    db_user: str = "mcbot"
+    db_password: str = ""
+    db_name: str = "mcverify"
+    db_pool_min: int = 1
+    db_pool_max: int = 10
 
     log_level: str = "INFO"
 
@@ -93,15 +99,20 @@ class Config:
             raise ConfigError(
                 "DISCORD_TOKEN fehlt.\n"
                 "  -> Lege eine .env-Datei an (cp .env.example .env)\n"
+                "  -> und trage dort DISCORD_TOKEN=... ein."
             )
         if token.lower().startswith("dein_") or token == "DEIN_BOT_TOKEN_HIER":
-            raise ConfigError("DISCORD_TOKEN ist  Platzhalter")
+            raise ConfigError("DISCORD_TOKEN ist noch der Platzhalter aus .env.example.")
 
         admins = set(ADMIN_USER_IDS_HARDCODED) | _env_id_set("ADMIN_USER_IDS")
 
-        data_file = Path(_env_str("DATA_FILE", "data/store.json"))
-        if not data_file.is_absolute():
-            data_file = BASE_DIR / data_file
+        db_password = _env_str("DB_PASSWORD")
+        if not db_password:
+            raise ConfigError(
+                "DB_PASSWORD fehlt.\n"
+                "  -> Trage in der .env die Zugangsdaten deiner MariaDB ein.\n"
+                "     Siehe .env.example und den Abschnitt 'Datenbank' in der README."
+            )
 
         cfg = cls(
             token=token,
@@ -111,7 +122,13 @@ class Config:
             admin_user_ids=admins,
             code_ttl_minutes=max(1, _env_int("CODE_TTL_MINUTES", 10)),
             code_requests_per_hour=max(1, _env_int("CODE_REQUESTS_PER_HOUR", 5)),
-            data_file=data_file,
+            db_host=_env_str("DB_HOST", "127.0.0.1"),
+            db_port=_env_int("DB_PORT", 3306),
+            db_user=_env_str("DB_USER", "mcbot"),
+            db_password=db_password,
+            db_name=_env_str("DB_NAME", "mcverify"),
+            db_pool_min=max(1, _env_int("DB_POOL_MIN", 1)),
+            db_pool_max=max(2, _env_int("DB_POOL_MAX", 10)),
             log_level=_env_str("LOG_LEVEL", "INFO").upper(),
             http_api_enabled=_env_bool("HTTP_API_ENABLED", False),
             http_api_host=_env_str("HTTP_API_HOST", "127.0.0.1"),
@@ -139,5 +156,5 @@ class Config:
             f"admins={len(self.admin_user_ids)} "
             f"code_ttl={self.code_ttl_minutes}min "
             f"http_api={'on' if self.http_api_enabled else 'off'} "
-            f"data_file={self.data_file}"
+            f"db={self.db_user}@{self.db_host}:{self.db_port}/{self.db_name}"
         )

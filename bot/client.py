@@ -36,7 +36,7 @@ class MCVerifyBot(commands.Bot):
         )
 
         self.config = config
-        self.store = Store(config.data_file)
+        self.store = Store.from_config(config)
         self.codes = CodeService(self.store, ttl_minutes=config.code_ttl_minutes)
         self.mojang = MojangService()
         self.verification = VerificationService(
@@ -98,6 +98,8 @@ class MCVerifyBot(commands.Bot):
         if not self.config.admin_user_ids:
             log.warning(
                 "!! Es ist KEIN Admin konfiguriert. /panel, /reset und /list "
+                "sind damit für niemanden nutzbar. Trage deine Discord-User-ID "
+                "in bot/config.py (ADMIN_USER_IDS_HARDCODED) oder in der .env "
                 "(ADMIN_USER_IDS) ein."
             )
 
@@ -139,7 +141,9 @@ class MCVerifyBot(commands.Bot):
                 len(missing), ", ".join(missing),
             )
             log.warning(
-                "emjoi weeden nur als text angeizt"
+                "Discord zeigt sie dann nur als Text an. Lösung: den Bot auf "
+                "den Server einladen, auf dem die Emojis liegen - oder die "
+                "Emojis im Developer Portal unter 'Emojis' hochladen."
             )
         else:
             log.info("Alle Custom-Emojis sind erreichbar.")
@@ -183,11 +187,11 @@ class MCVerifyBot(commands.Bot):
         log.exception("Fehler in Slash-Command: %s", error)
 
     async def close(self) -> None:
-        log.info("Bot wird beendet - speichere Daten ...")
+        log.info("Bot wird beendet ...")
         try:
-            await self.store.save()
+            await self.store.close()
         except Exception:
-            log.exception("Daten konnten beim Beenden nicht gespeichert werden.")
+            log.exception("Datenbankverbindung konnte nicht geschlossen werden.")
         try:
             await self.mojang.close()
         except Exception:

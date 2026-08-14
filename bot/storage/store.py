@@ -1,19 +1,17 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
-import os
-import shutil
-import time
-from dataclasses import asdict, dataclass
+import warnings
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from typing import Any
+
+import aiomysql
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 1
+DUPLICATE_ENTRY = 1062
 
 
 def utcnow() -> datetime:
@@ -24,14 +22,20 @@ def iso(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).isoformat()
 
 
-def parse_iso(value: str | None) -> datetime | None:
+def parse_iso(value: str | datetime | None) -> datetime | None:
     if not value:
         return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
     try:
         dt = datetime.fromisoformat(value)
     except ValueError:
         return None
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def to_db(dt: datetime) -> datetime:
+    return dt.astimezone(timezone.utc).replace(tzinfo=None, microsecond=0)
 
 
 @dataclass(slots=True)
@@ -55,18 +59,16 @@ class VerifiedUser:
     def body_url(self) -> str:
         return f"https://mc-heads.net/body/{self.minecraft_uuid}/128"
 
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
     @classmethod
-    def from_dict(cls, raw: dict[str, Any]) -> "VerifiedUser":
+    def from_row(cls, row: dict[str, Any]) -> "VerifiedUser":
+        verified_at = row.get("verified_at")
         return cls(
-            discord_id=str(raw["discord_id"]),
-            minecraft_uuid=str(raw["minecraft_uuid"]),
-            minecraft_username=str(raw.get("minecraft_username") or "?"),
-            verified=bool(raw.get("verified", True)),
-            verified_at=str(raw.get("verified_at") or iso(utcnow())),
-            skin_url=raw.get("skin_url"),
+            discord_id=str(row["discord_id"]),
+            minecraft_uuid=str(row["minecraft_uuid"]),
+            minecraft_username=str(row.get("minecraft_username") or "?"),
+            verified=bool(row.get("verified", True)),
+            verified_at=iso(parse_iso(verified_at) or utcnow()),
+            skin_url=row.get("skin_url"),
         )
 
 
@@ -86,128 +88,176 @@ class VerificationCode:
     def is_expired(self, now: datetime | None = None) -> bool:
         return (now or utcnow()) >= self.expires_dt
 
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
     @classmethod
-    def from_dict(cls, raw: dict[str, Any]) -> "VerificationCode":
+    def from_row(cls, row: dict[str, Any]) -> "VerificationCode":
+        used_at = parse_iso(row.get("used_at"))
         return cls(
-            code=str(raw["code"]),
-            discord_id=str(raw["discord_id"]),
-            created_at=str(raw["created_at"]),
-            expires_at=str(raw["expires_at"]),
-            used=bool(raw.get("used", False)),
-            used_at=raw.get("used_at"),
+            code=str(row["code"]),
+            discord_id=str(row["discord_id"]),
+            created_at=iso(parse_iso(row.get("created_at")) or utcnow()),
+            expires_at=iso(parse_iso(row.get("expires_at")) or utcnow()),
+            used=bool(row.get("used", False)),
+            used_at=iso(used_at) if used_at else None,
         )
 
 
+SCHEMA = (
+    """
+    CREATE TABLE IF NOT EXISTS users (
+        discord_id         BIGINT UNSIGNED NOT NULL,
+        minecraft_uuid     CHAR(36)        NOT NULL,
+        minecraft_username VARCHAR(16)     NOT NULL,
+        verified           TINYINT(1)      NOT NULL DEFAULT 1,
+        verified_at        DATETIME        NOT NULL,
+        skin_url           VARCHAR(255)             DEFAULT NULL,
+        PRIMARY KEY (discord_id),
+        UNIQUE KEY uq_users_uuid (minecraft_uuid),
+        KEY ix_users_username (minecraft_username)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS verification_codes (
+        code       VARCHAR(16)     NOT NULL,
+        discord_id BIGINT UNSIGNED NOT NULL,
+        created_at DATETIME        NOT NULL,
+        expires_at DATETIME        NOT NULL,
+        used       TINYINT(1)      NOT NULL DEFAULT 0,
+        used_at    DATETIME                 DEFAULT NULL,
+        PRIMARY KEY (code),
+        KEY ix_codes_discord (discord_id),
+        KEY ix_codes_expires (expires_at),
+        KEY ix_codes_open (discord_id, used, expires_at)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS rate_limits (
+        discord_id BIGINT UNSIGNED NOT NULL,
+        hit_at     DATETIME        NOT NULL,
+        KEY ix_rate (discord_id, hit_at)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    """,
+)
+
+
 class Store:
-    def __init__(self, path: Path) -> None:
-        self._path = Path(path)
+    def __init__(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 3306,
+        user: str = "mcbot",
+        password: str = "",
+        database: str = "mcverify",
+        pool_min: int = 1,
+        pool_max: int = 10,
+    ) -> None:
+        self._host = host
+        self._port = port
+        self._user = user
+        self._password = password
+        self._database = database
+        self._pool_min = pool_min
+        self._pool_max = pool_max
+        self._pool: aiomysql.Pool | None = None
         self._lock = asyncio.Lock()
-        self._users: dict[str, VerifiedUser] = {}
-        self._uuid_index: dict[str, str] = {}
-        self._codes: dict[str, VerificationCode] = {}
-        self._rate: dict[str, list[float]] = {}
-        self._dirty = False
+
+    @classmethod
+    def from_config(cls, config: Any) -> "Store":
+        return cls(
+            host=config.db_host,
+            port=config.db_port,
+            user=config.db_user,
+            password=config.db_password,
+            database=config.db_name,
+            pool_min=config.db_pool_min,
+            pool_max=config.db_pool_max,
+        )
 
     async def load(self) -> None:
-        async with self._lock:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._pool = await aiomysql.create_pool(
+            host=self._host,
+            port=self._port,
+            user=self._user,
+            password=self._password,
+            db=self._database,
+            minsize=self._pool_min,
+            maxsize=self._pool_max,
+            autocommit=True,
+            charset="utf8mb4",
+            connect_timeout=10,
+            pool_recycle=3600,
+        )
 
-            if not self._path.exists():
-                log.info("Kein Datenspeicher gefunden - lege %s neu an.", self._path)
-                self._persist_unlocked()
-                return
+        async with self._pool.acquire() as conn:
+            async with conn.cursor() as cur:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    for statement in SCHEMA:
+                        await cur.execute(statement)
+                await cur.execute("SELECT VERSION()")
+                version = (await cur.fetchone())[0]
+                await cur.execute("SELECT COUNT(*) FROM users")
+                users = (await cur.fetchone())[0]
+                await cur.execute("SELECT COUNT(*) FROM verification_codes")
+                codes = (await cur.fetchone())[0]
 
-            try:
-                raw = json.loads(self._path.read_text(encoding="utf-8") or "{}")
-            except (json.JSONDecodeError, OSError) as exc:
-                backup = self._path.with_suffix(
-                    f".corrupt-{int(time.time())}.json"
-                )
-                log.error(
-                    "Datenspeicher %s ist beschädigt (%s). Sichere nach %s und "
-                    "starte mit leerem Speicher.", self._path, exc, backup,
-                )
-                try:
-                    shutil.copy2(self._path, backup)
-                except OSError:
-                    pass
-                raw = {}
+        log.info("MariaDB %s verbunden (%s@%s:%s/%s).",
+                 version, self._user, self._host, self._port, self._database)
+        log.info("Datenbank geladen: %d verifizierte User, %d Codes.", users, codes)
 
-            for key, value in (raw.get("users") or {}).items():
-                try:
-                    self._users[str(key)] = VerifiedUser.from_dict(value)
-                except (KeyError, TypeError) as exc:
-                    log.warning("Überspringe defekten User-Eintrag %s: %s", key, exc)
-
-            self._uuid_index = {
-                u.minecraft_uuid.lower(): did for did, u in self._users.items()
-            }
-
-            for key, value in (raw.get("codes") or {}).items():
-                try:
-                    self._codes[str(key)] = VerificationCode.from_dict(value)
-                except (KeyError, TypeError) as exc:
-                    log.warning("Überspringe defekten Code-Eintrag: %s", exc)
-
-            log.info(
-                "Datenspeicher geladen: %d verifizierte User, %d Codes.",
-                len(self._users), len(self._codes),
-            )
-
-    def _serialise(self) -> dict[str, Any]:
-        return {
-            "version": SCHEMA_VERSION,
-            "users": {k: v.to_dict() for k, v in self._users.items()},
-            "uuid_index": dict(self._uuid_index),
-            "codes": {k: v.to_dict() for k, v in self._codes.items()},
-        }
-
-    def _persist_unlocked(self) -> None:
-        tmp = self._path.with_suffix(".tmp")
-        try:
-            tmp.write_text(
-                json.dumps(self._serialise(), indent=2, ensure_ascii=False),
-                encoding="utf-8",
-            )
-            os.replace(tmp, self._path)
-            self._dirty = False
-        except OSError as exc:
-            log.exception("Konnte Datenspeicher nicht schreiben: %s", exc)
-            raise
-        finally:
-            if tmp.exists():
-                try:
-                    tmp.unlink()
-                except OSError:
-                    pass
+    async def close(self) -> None:
+        if self._pool is not None:
+            self._pool.close()
+            await self._pool.wait_closed()
+            self._pool = None
 
     async def save(self) -> None:
-        async with self._lock:
-            self._persist_unlocked()
+        return None
+
+    def _require_pool(self) -> aiomysql.Pool:
+        if self._pool is None:
+            raise RuntimeError("Store.load() wurde nicht aufgerufen.")
+        return self._pool
+
+    async def _fetchone(self, sql: str, args: tuple = ()) -> dict[str, Any] | None:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                await cur.execute(sql, args)
+                return await cur.fetchone()
+
+    async def _fetchall(self, sql: str, args: tuple = ()) -> list[dict[str, Any]]:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                await cur.execute(sql, args)
+                return list(await cur.fetchall())
+
+    async def _execute(self, sql: str, args: tuple = ()) -> int:
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(sql, args)
+                return cur.rowcount
 
     async def get_user(self, discord_id: int | str) -> VerifiedUser | None:
-        async with self._lock:
-            return self._users.get(str(discord_id))
+        row = await self._fetchone(
+            "SELECT * FROM users WHERE discord_id = %s", (int(discord_id),)
+        )
+        return VerifiedUser.from_row(row) if row else None
 
     async def get_user_by_uuid(self, uuid: str) -> VerifiedUser | None:
-        async with self._lock:
-            discord_id = self._uuid_index.get(uuid.lower())
-            return self._users.get(discord_id) if discord_id else None
+        row = await self._fetchone(
+            "SELECT * FROM users WHERE minecraft_uuid = %s", (uuid.lower(),)
+        )
+        return VerifiedUser.from_row(row) if row else None
 
     async def all_users(self) -> list[VerifiedUser]:
-        async with self._lock:
-            return sorted(
-                self._users.values(),
-                key=lambda u: u.verified_at,
-                reverse=True,
-            )
+        rows = await self._fetchall("SELECT * FROM users ORDER BY verified_at DESC")
+        return [VerifiedUser.from_row(row) for row in rows]
 
     async def count_users(self) -> int:
-        async with self._lock:
-            return len(self._users)
+        row = await self._fetchone("SELECT COUNT(*) AS n FROM users")
+        return int(row["n"]) if row else 0
 
     async def link(
         self,
@@ -216,118 +266,205 @@ class Store:
         minecraft_username: str,
         skin_url: str | None = None,
     ) -> VerifiedUser:
-        did = str(discord_id)
-        uuid_l = minecraft_uuid.lower()
+        did = int(discord_id)
+        uuid = minecraft_uuid.lower()
+        now = utcnow()
 
-        async with self._lock:
-            owner = self._uuid_index.get(uuid_l)
-            if owner and owner != did:
-                raise UUIDAlreadyLinked(owner)
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                try:
+                    await cur.execute(
+                        "INSERT INTO users (discord_id, minecraft_uuid, "
+                        "minecraft_username, verified, verified_at, skin_url) "
+                        "VALUES (%s, %s, %s, 1, %s, %s)",
+                        (did, uuid, minecraft_username, to_db(now), skin_url),
+                    )
+                except aiomysql.IntegrityError as exc:
+                    if exc.args[0] != DUPLICATE_ENTRY:
+                        raise
 
-            user = VerifiedUser(
-                discord_id=did,
-                minecraft_uuid=minecraft_uuid,
-                minecraft_username=minecraft_username,
-                verified=True,
-                verified_at=iso(utcnow()),
-                skin_url=skin_url,
-            )
-            self._users[did] = user
-            self._uuid_index[uuid_l] = did
-            self._persist_unlocked()
-            return user
+                    await cur.execute(
+                        "SELECT discord_id FROM users WHERE minecraft_uuid = %s",
+                        (uuid,),
+                    )
+                    owner = await cur.fetchone()
+                    if owner and int(owner["discord_id"]) != did:
+                        raise UUIDAlreadyLinked(str(owner["discord_id"])) from None
+
+                    await cur.execute(
+                        "UPDATE users SET minecraft_uuid = %s, "
+                        "minecraft_username = %s, verified = 1, "
+                        "verified_at = %s, skin_url = %s "
+                        "WHERE discord_id = %s",
+                        (uuid, minecraft_username, to_db(now), skin_url, did),
+                    )
+
+        return VerifiedUser(
+            discord_id=str(did),
+            minecraft_uuid=uuid,
+            minecraft_username=minecraft_username,
+            verified=True,
+            verified_at=iso(now),
+            skin_url=skin_url,
+        )
 
     async def unlink(self, discord_id: int | str) -> VerifiedUser | None:
-        did = str(discord_id)
-        async with self._lock:
-            user = self._users.pop(did, None)
-            if user:
-                self._uuid_index.pop(user.minecraft_uuid.lower(), None)
-            for code in [c for c, v in self._codes.items() if v.discord_id == did]:
-                self._codes.pop(code, None)
-            self._rate.pop(did, None)
-            self._persist_unlocked()
-            return user
+        did = int(discord_id)
+        user = await self.get_user(did)
+        if user is None:
+            return None
+
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            await conn.begin()
+            try:
+                async with conn.cursor() as cur:
+                    await cur.execute("DELETE FROM users WHERE discord_id = %s", (did,))
+                    await cur.execute(
+                        "DELETE FROM verification_codes WHERE discord_id = %s", (did,)
+                    )
+                    await cur.execute(
+                        "DELETE FROM rate_limits WHERE discord_id = %s", (did,)
+                    )
+                await conn.commit()
+            except Exception:
+                await conn.rollback()
+                raise
+        return user
 
     async def code_exists(self, code: str) -> bool:
-        async with self._lock:
-            return code.upper() in self._codes
+        row = await self._fetchone(
+            "SELECT 1 AS n FROM verification_codes WHERE code = %s", (code.upper(),)
+        )
+        return row is not None
 
     async def put_code(self, entry: VerificationCode) -> None:
-        async with self._lock:
-            for key in [
-                c for c, v in self._codes.items()
-                if v.discord_id == entry.discord_id and not v.used
-            ]:
-                self._codes.pop(key, None)
-
-            self._codes[entry.code.upper()] = entry
-            self._persist_unlocked()
+        did = int(entry.discord_id)
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            await conn.begin()
+            try:
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        "DELETE FROM verification_codes "
+                        "WHERE discord_id = %s AND used = 0",
+                        (did,),
+                    )
+                    await cur.execute(
+                        "INSERT INTO verification_codes "
+                        "(code, discord_id, created_at, expires_at, used) "
+                        "VALUES (%s, %s, %s, %s, 0)",
+                        (
+                            entry.code.upper(),
+                            did,
+                            to_db(parse_iso(entry.created_at) or utcnow()),
+                            to_db(parse_iso(entry.expires_at) or utcnow()),
+                        ),
+                    )
+                await conn.commit()
+            except Exception:
+                await conn.rollback()
+                raise
 
     async def get_code(self, code: str) -> VerificationCode | None:
-        async with self._lock:
-            return self._codes.get(code.upper())
+        row = await self._fetchone(
+            "SELECT * FROM verification_codes WHERE code = %s", (code.upper(),)
+        )
+        return VerificationCode.from_row(row) if row else None
 
     async def consume_code(self, code: str) -> VerificationCode | None:
-        async with self._lock:
-            entry = self._codes.get(code.upper())
-            if entry is None or entry.used:
-                return None
-            entry.used = True
-            entry.used_at = iso(utcnow())
-            self._persist_unlocked()
-            return entry
+        upper = code.upper()
+        now = utcnow()
+
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            async with conn.cursor() as cur:
+                affected = await cur.execute(
+                    "UPDATE verification_codes SET used = 1, used_at = %s "
+                    "WHERE code = %s AND used = 0",
+                    (to_db(now), upper),
+                )
+        if not affected:
+            return None
+        return await self.get_code(upper)
 
     async def active_code_for(self, discord_id: int | str) -> VerificationCode | None:
-        did = str(discord_id)
-        now = utcnow()
-        async with self._lock:
-            for entry in self._codes.values():
-                if entry.discord_id == did and not entry.used and not entry.is_expired(now):
-                    return entry
-            return None
+        row = await self._fetchone(
+            "SELECT * FROM verification_codes "
+            "WHERE discord_id = %s AND used = 0 AND expires_at > %s "
+            "ORDER BY created_at DESC LIMIT 1",
+            (int(discord_id), to_db(utcnow())),
+        )
+        return VerificationCode.from_row(row) if row else None
 
     async def purge_expired_codes(self, keep_used_hours: int = 24) -> int:
         now = utcnow()
-        cutoff = now - timedelta(hours=keep_used_hours)
-        removed = 0
-        async with self._lock:
-            for key, entry in list(self._codes.items()):
-                expired = entry.is_expired(now)
-                used_old = entry.used and (parse_iso(entry.used_at) or now) < cutoff
-                if expired or used_old:
-                    self._codes.pop(key, None)
-                    removed += 1
-            if removed:
-                self._persist_unlocked()
+        cutoff = to_db(now - timedelta(hours=keep_used_hours))
+        removed = await self._execute(
+            "DELETE FROM verification_codes "
+            "WHERE (used = 0 AND expires_at <= %s) "
+            "   OR (used = 1 AND used_at IS NOT NULL AND used_at < %s)",
+            (to_db(now), cutoff),
+        )
+        await self._execute(
+            "DELETE FROM rate_limits WHERE hit_at < %s",
+            (to_db(now - timedelta(hours=2)),),
+        )
         return removed
 
     async def hit_rate_limit(
         self, discord_id: int | str, limit: int, window_seconds: int = 3600
     ) -> tuple[bool, int]:
-        did = str(discord_id)
-        now = time.monotonic()
+        did = int(discord_id)
+        now = utcnow()
+        since = to_db(now - timedelta(seconds=window_seconds))
+
         async with self._lock:
-            hits = [t for t in self._rate.get(did, []) if now - t < window_seconds]
-            if len(hits) >= limit:
-                retry_in = int(window_seconds - (now - hits[0])) + 1
-                self._rate[did] = hits
-                return False, max(retry_in, 1)
-            hits.append(now)
-            self._rate[did] = hits
-            return True, 0
+            pool = self._require_pool()
+            async with pool.acquire() as conn:
+                async with conn.cursor(aiomysql.DictCursor) as cur:
+                    await cur.execute(
+                        "DELETE FROM rate_limits WHERE discord_id = %s AND hit_at < %s",
+                        (did, since),
+                    )
+                    await cur.execute(
+                        "SELECT COUNT(*) AS n, MIN(hit_at) AS oldest "
+                        "FROM rate_limits WHERE discord_id = %s",
+                        (did,),
+                    )
+                    row = await cur.fetchone()
+                    hits = int(row["n"]) if row else 0
+
+                    if hits >= limit:
+                        oldest = parse_iso(row["oldest"]) or now
+                        retry = int(
+                            window_seconds - (now - oldest).total_seconds()
+                        ) + 1
+                        return False, max(retry, 1)
+
+                    await cur.execute(
+                        "INSERT INTO rate_limits (discord_id, hit_at) VALUES (%s, %s)",
+                        (did, to_db(now)),
+                    )
+        return True, 0
 
     async def stats(self) -> dict[str, int]:
-        now = utcnow()
-        async with self._lock:
-            active = sum(
-                1 for c in self._codes.values() if not c.used and not c.is_expired(now)
-            )
-            return {
-                "users": len(self._users),
-                "codes_total": len(self._codes),
-                "codes_active": active,
-            }
+        row = await self._fetchone(
+            "SELECT "
+            "(SELECT COUNT(*) FROM users) AS users, "
+            "(SELECT COUNT(*) FROM verification_codes) AS codes_total, "
+            "(SELECT COUNT(*) FROM verification_codes "
+            " WHERE used = 0 AND expires_at > %s) AS codes_active",
+            (to_db(utcnow()),),
+        )
+        if not row:
+            return {"users": 0, "codes_total": 0, "codes_active": 0}
+        return {
+            "users": int(row["users"]),
+            "codes_total": int(row["codes_total"]),
+            "codes_active": int(row["codes_active"]),
+        }
 
 
 class UUIDAlreadyLinked(Exception):
