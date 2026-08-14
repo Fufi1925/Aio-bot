@@ -99,20 +99,15 @@ class Config:
             raise ConfigError(
                 "DISCORD_TOKEN fehlt.\n"
                 "  -> Lege eine .env-Datei an (cp .env.example .env)\n"
-                "  -> und trage dort DISCORD_TOKEN=... ein."
             )
         if token.lower().startswith("dein_") or token == "DEIN_BOT_TOKEN_HIER":
-            raise ConfigError("DISCORD_TOKEN ist noch der Platzhalter aus .env.example.")
+            raise ConfigError("DISCORD_TOKEN ist  Platzhalter")
 
         admins = set(ADMIN_USER_IDS_HARDCODED) | _env_id_set("ADMIN_USER_IDS")
 
         db_password = _env_str("DB_PASSWORD")
         if not db_password:
-            raise ConfigError(
-                "DB_PASSWORD fehlt.\n"
-                "  -> Trage in der .env die Zugangsdaten deiner MariaDB ein.\n"
-                "     Siehe .env.example und den Abschnitt 'Datenbank' in der README."
-            )
+            raise ConfigError("DB_PASSWORD fehlt.")
 
         cfg = cls(
             token=token,

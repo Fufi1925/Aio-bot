@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import logging
 
-import aiomysql
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
@@ -54,8 +53,6 @@ class VerificationCog(commands.Cog):
             removed = await self.codes.purge()
             if removed:
                 log.debug("Aufräumen: %d abgelaufene/alte Codes entfernt.", removed)
-        except (RuntimeError, aiomysql.Error) as exc:
-            log.warning("Aufräumen übersprungen, Datenbank nicht erreichbar: %s", exc)
         except Exception:
             log.exception("Fehler beim Aufräumen der Codes.")
 

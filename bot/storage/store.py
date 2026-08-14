@@ -61,13 +61,12 @@ class VerifiedUser:
 
     @classmethod
     def from_row(cls, row: dict[str, Any]) -> "VerifiedUser":
-        verified_at = row.get("verified_at")
         return cls(
             discord_id=str(row["discord_id"]),
             minecraft_uuid=str(row["minecraft_uuid"]),
             minecraft_username=str(row.get("minecraft_username") or "?"),
             verified=bool(row.get("verified", True)),
-            verified_at=iso(parse_iso(verified_at) or utcnow()),
+            verified_at=iso(parse_iso(row.get("verified_at")) or utcnow()),
             skin_url=row.get("skin_url"),
         )
 
@@ -125,7 +124,6 @@ SCHEMA = (
         used_at    DATETIME                 DEFAULT NULL,
         PRIMARY KEY (code),
         KEY ix_codes_discord (discord_id),
-        KEY ix_codes_expires (expires_at),
         KEY ix_codes_open (discord_id, used, expires_at)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     """,
@@ -204,14 +202,14 @@ class Store:
                  version, self._user, self._host, self._port, self._database)
         log.info("Datenbank geladen: %d verifizierte User, %d Codes.", users, codes)
 
+    async def save(self) -> None:
+        return None
+
     async def close(self) -> None:
         if self._pool is not None:
             self._pool.close()
             await self._pool.wait_closed()
             self._pool = None
-
-    async def save(self) -> None:
-        return None
 
     def _require_pool(self) -> aiomysql.Pool:
         if self._pool is None:
@@ -375,16 +373,11 @@ class Store:
 
     async def consume_code(self, code: str) -> VerificationCode | None:
         upper = code.upper()
-        now = utcnow()
-
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
-            async with conn.cursor() as cur:
-                affected = await cur.execute(
-                    "UPDATE verification_codes SET used = 1, used_at = %s "
-                    "WHERE code = %s AND used = 0",
-                    (to_db(now), upper),
-                )
+        affected = await self._execute(
+            "UPDATE verification_codes SET used = 1, used_at = %s "
+            "WHERE code = %s AND used = 0",
+            (to_db(utcnow()), upper),
+        )
         if not affected:
             return None
         return await self.get_code(upper)
@@ -400,12 +393,11 @@ class Store:
 
     async def purge_expired_codes(self, keep_used_hours: int = 24) -> int:
         now = utcnow()
-        cutoff = to_db(now - timedelta(hours=keep_used_hours))
         removed = await self._execute(
             "DELETE FROM verification_codes "
             "WHERE (used = 0 AND expires_at <= %s) "
             "   OR (used = 1 AND used_at IS NOT NULL AND used_at < %s)",
-            (to_db(now), cutoff),
+            (to_db(now), to_db(now - timedelta(hours=keep_used_hours))),
         )
         await self._execute(
             "DELETE FROM rate_limits WHERE hit_at < %s",
